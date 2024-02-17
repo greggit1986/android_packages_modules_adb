@@ -116,6 +116,7 @@ cc_defaults {
     cflags: [
         "-UADB_HOST",
         "-DADB_HOST=0",
+        "-DLEGACY_FFS=1",
     ],
 }
 
@@ -611,6 +612,11 @@ cc_library_static {
                 "daemon/usb_legacy.cpp",
                 "daemon/watchdog.cpp",
             ],
+        },
+        linux_glibc: {
+            srcs: [
+                "daemon/usb_dummy.cpp",
+             ]
         },
         linux_glibc: {
             srcs: [

@@ -95,6 +95,7 @@ cc_defaults {
 
     srcs: [
         "app_processes.proto",
+        ":adb_host_proto",
     ],
     target: {
         windows: {

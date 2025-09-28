@@ -18,10 +18,6 @@
 
 #include "sysdeps.h"
 
-#if defined(__BIONIC__)
-#include <android/fdsan.h>
-#endif
-
 #include <errno.h>
 #include <getopt.h>
 #include <malloc.h>
@@ -55,14 +51,17 @@
 #include "adb_utils.h"
 #include "adb_wifi.h"
 #include "socket_spec.h"
+#include "tradeinmode.h"
 #include "transport.h"
 
 #include "daemon/jdwp_service.h"
 #include "daemon/mdns.h"
+#include "daemon/transport_daemon.h"
 #include "daemon/watchdog.h"
 
 #if defined(__ANDROID__)
 static const char* root_seclabel = nullptr;
+static const char* tim_seclabel = nullptr;
 
 static bool should_drop_privileges() {
     // The properties that affect `adb root` and `adb unroot` are ro.secure and
@@ -96,7 +95,7 @@ static bool should_drop_privileges() {
     return drop;
 }
 
-static void drop_privileges(int server_port) {
+static void drop_privileges() {
     ScopedMinijail jail(minijail_new());
 
     // Add extra groups:
@@ -119,13 +118,24 @@ static void drop_privileges(int server_port) {
                       AID_EXT_OBB_RW,   AID_READTRACEFS};
     minijail_set_supplementary_gids(jail.get(), arraysize(groups), groups);
 
-    // Don't listen on a port (default 5037) if running in secure mode.
     // Don't run as root if running in secure mode.
     if (should_drop_privileges()) {
         const bool should_drop_caps = !__android_log_is_debuggable();
 
         if (should_drop_caps) {
-            minijail_use_caps(jail.get(), CAP_TO_MASK(CAP_SETUID) | CAP_TO_MASK(CAP_SETGID));
+            // CAP_SETUI and CAP_SETGID are required for change_uid and change_gid calls below.
+            // CAP_SYS_NICE needs to be in the bounding set of adbd for sh spawned from `adb shell`
+            // to also have it in the bounding set. This in turn is required to be able to launch
+            // VMs from shell (e.g. adb shell /apex/com.android.virt/bin/vm run-microdroid).
+            // Full fork+execve chain looks like this:
+            //   adbd (CapBnd: CAP_SYS_NICE) -> /system/bin/sh (CapBnd: CAP_SYS_NICE) ->
+            //   /apex/com.android.virt/bin/vm (CapBnd: CAP_SYS_NICE) ->
+            //   virtmngr (CapBnd: CAP_SYS_NICE) -> crosvm (CapEff: CAP_SYS_NICE).
+            // Note: the adbd will drop it's effective capabilities several lines below, while the
+            // /system/bin/sh process spawned from adbd will run as non-root uid, hence won't be
+            // able to use the CAP_SYS_NICE capability in the first place.
+            minijail_use_caps(jail.get(), CAP_TO_MASK(CAP_SETUID) | CAP_TO_MASK(CAP_SETGID) |
+                                                  CAP_TO_MASK(CAP_SYS_NICE));
         }
 
         minijail_change_gid(jail.get(), AID_SHELL);
@@ -144,7 +154,7 @@ static void drop_privileges(int server_port) {
             PLOG(FATAL) << "cap_clear_flag(INHERITABLE) failed";
         }
         if (cap_clear_flag(caps.get(), CAP_EFFECTIVE) == -1) {
-            PLOG(FATAL) << "cap_clear_flag(PEMITTED) failed";
+            PLOG(FATAL) << "cap_clear_flag(EFFECTIVE) failed";
         }
         if (cap_clear_flag(caps.get(), CAP_PERMITTED) == -1) {
             PLOG(FATAL) << "cap_clear_flag(PEMITTED) failed";
@@ -153,7 +163,12 @@ static void drop_privileges(int server_port) {
             PLOG(FATAL) << "cap_set_proc() failed";
         }
 
-        D("Local port disabled");
+        if (should_enter_tradeinmode()) {
+            enter_tradeinmode(tim_seclabel);
+            auth_required = false;
+        } else if (is_in_tradein_evaluation_mode()) {
+            auth_required = false;
+        }
     } else {
         // minijail_enter() will abort if any priv-dropping step fails.
         minijail_enter(jail.get());
@@ -189,23 +204,14 @@ static void setup_adb(const std::vector<std::string>& addrs) {
 #endif
     for (const auto& addr : addrs) {
         LOG(INFO) << "adbd listening on " << addr;
-        local_init(addr);
+        init_transport_socket_server(addr);
     }
 }
 
-int adbd_main(int server_port) {
+int adbd_main() {
     umask(0);
 
     signal(SIGPIPE, SIG_IGN);
-
-#if defined(__BIONIC__)
-    auto fdsan_level = android_fdsan_get_error_level();
-    if (fdsan_level == ANDROID_FDSAN_ERROR_LEVEL_DISABLED) {
-        android_fdsan_set_error_level(ANDROID_FDSAN_ERROR_LEVEL_WARN_ONCE);
-    }
-#endif
-
-    init_transport_registration();
 
     // We need to call this even if auth isn't enabled because the file
     // descriptor will always be open.
@@ -233,7 +239,7 @@ int adbd_main(int server_port) {
     }
 
 #if defined(__ANDROID__)
-    drop_privileges(server_port);
+    drop_privileges();
 #endif
 
 #if defined(__ANDROID__)
@@ -313,6 +319,7 @@ int main(int argc, char** argv) {
     while (true) {
         static struct option opts[] = {
                 {"root_seclabel", required_argument, nullptr, 's'},
+                {"tim_seclabel", required_argument, nullptr, 't'},
                 {"device_banner", required_argument, nullptr, 'b'},
                 {"version", no_argument, nullptr, 'v'},
                 {"logpostfsdata", no_argument, nullptr, 'l'},
@@ -329,6 +336,9 @@ int main(int argc, char** argv) {
 #if defined(__ANDROID__)
             case 's':
                 root_seclabel = optarg;
+                break;
+            case 't':
+                tim_seclabel = optarg;
                 break;
 #endif
             case 'b':
@@ -352,5 +362,5 @@ int main(int argc, char** argv) {
     adb_trace_init(argv);
 
     D("Handling main()");
-    return adbd_main(DEFAULT_ADB_PORT);
+    return adbd_main();
 }

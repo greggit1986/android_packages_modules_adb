@@ -262,7 +262,14 @@ static bool __adb_check_server_version(std::string* error) {
     } else if (fd == -2) {
         fprintf(stderr, "* daemon not running; starting now at %s\n", __adb_server_socket_spec);
     start_server:
-        if (launch_server(__adb_server_socket_spec, __adb_client_one_device)) {
+        // On a "one_device_required" system, the server will not start without the "one_device"
+        // parameter. If "--one_device" was not provided (__adb_client_one_device), we attempt
+        // to find the value from the "-s" parameter (__adb_serial).
+        const char* one_device = __adb_client_one_device;
+        if (!one_device && __adb_serial && is_one_device_mandatory()) {
+            one_device = __adb_serial;
+        }
+        if (launch_server(__adb_server_socket_spec, one_device)) {
             fprintf(stderr, "* failed to start daemon\n");
             // launch_server() has already printed detailed error info, so just
             // return a generic error string about the overall adb_connect()
@@ -424,7 +431,7 @@ std::string format_host_command(const char* command) {
 
 const std::optional<FeatureSet>& adb_get_feature_set(std::string* error) {
     static std::mutex feature_mutex [[clang::no_destroy]];
-    static std::optional<FeatureSet> features [[clang::no_destroy]] GUARDED_BY(feature_mutex);
+    static std::optional<FeatureSet> features [[clang::no_destroy]];
     std::lock_guard<std::mutex> lock(feature_mutex);
     if (!features) {
         std::string result;
@@ -438,4 +445,34 @@ const std::optional<FeatureSet>& adb_get_feature_set(std::string* error) {
         }
     }
     return features;
+}
+
+[[noreturn]] static void error_exit_va(int error, const char* fmt, va_list va) {
+    fflush(stdout);
+    fprintf(stderr, "%s: ", android::base::Basename(android::base::GetExecutablePath()).c_str());
+
+    vfprintf(stderr, fmt, va);
+
+    if (error != 0) {
+        fprintf(stderr, ": %s", strerror(error));
+    }
+
+    putc('\n', stderr);
+    fflush(stderr);
+
+    exit(EXIT_FAILURE);
+}
+
+void error_exit(const char* fmt, ...) {
+    va_list va;
+    va_start(va, fmt);
+    error_exit_va(0, fmt, va);
+    va_end(va);
+}
+
+void perror_exit(const char* fmt, ...) {
+    va_list va;
+    va_start(va, fmt);
+    error_exit_va(errno, fmt, va);
+    va_end(va);
 }

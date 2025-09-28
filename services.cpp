@@ -113,7 +113,7 @@ void connect_emulator(const std::string& port_spec, std::string* response) {
     // Check if the emulator is already known.
     // Note: There's a small but harmless race condition here: An emulator not
     // present just yet could be registered by another invocation right
-    // after doing this check here. However, local_connect protects
+    // after doing this check here. However, connect_emulator protects
     // against double-registration too. From here, a better error message
     // can be produced. In the case of the race condition, the very specific
     // error message won't be shown, but the data doesn't get corrupted.
@@ -125,7 +125,7 @@ void connect_emulator(const std::string& port_spec, std::string* response) {
 
     // Preconditions met, try to connect to the emulator.
     std::string error;
-    if (!local_connect_arbitrary_ports(console_port, adb_port, &error)) {
+    if (!connect_emulator_arbitrary_ports(console_port, adb_port, &error)) {
         *response = android::base::StringPrintf("Connected to emulator on ports %d,%d",
                                                 console_port, adb_port);
     } else {
@@ -149,7 +149,11 @@ static void connect_service(unique_fd fd, std::string host) {
 static void pair_service(unique_fd fd, std::string host, std::string password) {
     std::string response;
     adb_wifi_pair_device(host, password, response);
-    SendProtocolString(fd.get(), response);
+    if (android::base::StartsWith(response, "Successful")) {
+        SendProtocolString(fd.get(), response);
+    } else {
+        SendFail(fd, response);
+    }
 }
 
 static void wait_service(unique_fd fd, std::string serial, TransportId transport_id,
@@ -201,15 +205,24 @@ static void wait_service(unique_fd fd, std::string serial, TransportId transport
                 acquire_one_transport(transport_type, !serial.empty() ? serial.c_str() : nullptr,
                                       transport_id, &is_ambiguous, &error);
 
+        // If the target transport disconnect (to wait-for) is unclear, punt
+        // to the user for corrective action (e.g. specify `adb -s <>
+        // wait-for-disconnect`).
+        if (is_ambiguous) {
+            SendFail(fd, error);
+            return;
+        }
         for (const auto& state : states) {
             if (state == kCsOffline) {
                 // Special case for wait-for-disconnect:
-                // We want to wait for USB devices to completely disappear, but TCP devices can
-                // go into the offline state, since we automatically reconnect.
+                // We want to wait for USB devices to completely disappear, but
+                // TCP devices can go into the offline state, since we
+                // automatically reconnect (disabling WiFi or disconnecting
+                // from the WiFi connection would trigger transition from
+                // `device` to `offline`).
+                // If the transport is torn down (regardless of whether it is
+                // USB or wireless), unblock.
                 if (!t) {
-                    SendOkay(fd);
-                    return;
-                } else if (!t->GetUsbHandle()) {
                     SendOkay(fd);
                     return;
                 }
@@ -219,11 +232,6 @@ static void wait_service(unique_fd fd, std::string serial, TransportId transport
                     return;
                 }
             }
-        }
-
-        if (is_ambiguous) {
-            SendFail(fd, error);
-            return;
         }
 
         // Sleep before retrying.
@@ -242,9 +250,13 @@ static void wait_service(unique_fd fd, std::string serial, TransportId transport
 asocket* host_service_to_socket(std::string_view name, std::string_view serial,
                                 TransportId transport_id) {
     if (name == "track-devices") {
-        return create_device_tracker(false);
+        return create_device_tracker(SHORT_TEXT);
     } else if (name == "track-devices-l") {
-        return create_device_tracker(true);
+        return create_device_tracker(LONG_TEXT);
+    } else if (name == "track-devices-proto-binary") {
+        return create_device_tracker(PROTOBUF);
+    } else if (name == "track-devices-proto-text") {
+        return create_device_tracker(TEXT_PROTOBUF);
     } else if (android::base::ConsumePrefix(&name, "wait-for-")) {
         std::string spec(name);
         unique_fd fd =

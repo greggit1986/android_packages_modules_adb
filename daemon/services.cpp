@@ -28,6 +28,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <thread>
@@ -50,6 +51,7 @@
 #include "services.h"
 #include "socket_spec.h"
 #include "sysdeps.h"
+#include "tradeinmode.h"
 #include "transport.h"
 
 #include "daemon/file_sync_service.h"
@@ -274,6 +276,10 @@ asocket* daemon_service_to_socket(std::string_view name, atransport* transport) 
 unique_fd daemon_service_to_fd(std::string_view name, atransport* transport) {
     ADB_LOG(Service) << "transport " << transport->serial_name() << " opening service " << name;
 
+    if (is_in_tradeinmode() && !allow_tradeinmode_command(name)) {
+        return unique_fd{};
+    }
+
 #if defined(__ANDROID__) && !defined(__ANDROID_RECOVERY__)
     if (name.starts_with("abb:") || name.starts_with("abb_exec:")) {
         return execute_abb_command(name);
@@ -322,6 +328,23 @@ unique_fd daemon_service_to_fd(std::string_view name, atransport* transport) {
 
     if (android::base::ConsumePrefix(&name, "dev:")) {
         return unique_fd{unix_open(name, O_RDWR | O_CLOEXEC)};
+    } else if (android::base::ConsumePrefix(&name, "dev-raw:")) {
+        android::base::unique_fd fd(unix_open(name, O_RDWR | O_CLOEXEC));
+        termios tattr;
+
+        if (fd == -1) {
+            return unique_fd{};
+        }
+
+        if (tcgetattr(fd.get(), &tattr) == -1) {
+            return unique_fd{};
+        }
+        cfmakeraw(&tattr);
+        if (tcsetattr(fd.get(), TCSADRAIN, &tattr) == -1) {
+            return unique_fd{};
+        }
+
+        return fd;
     } else if (android::base::ConsumePrefix(&name, "jdwp:")) {
         pid_t pid;
         if (!ParseUint(&pid, name)) {

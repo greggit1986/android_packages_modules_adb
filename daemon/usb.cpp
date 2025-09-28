@@ -48,6 +48,7 @@
 
 #include "adb_unique_fd.h"
 #include "adb_utils.h"
+#include "apacket_reader.h"
 #include "daemon/property_monitor.h"
 #include "daemon/usb_ffs.h"
 #include "sysdeps/chrono.h"
@@ -56,9 +57,6 @@
 #include "types.h"
 
 using android::base::StringPrintf;
-
-// We can't find out whether we have support for AIO on ffs endpoints until we submit a read.
-static std::optional<bool> gFfsAioSupported;
 
 // Not all USB controllers support operations larger than 16k, so don't go above that.
 // Also, each submitted operation does an allocation in the kernel of that size, so we want to
@@ -216,7 +214,10 @@ struct UsbFfsConnection : public Connection {
         return true;
     }
 
-    virtual void Start() override final { StartMonitor(); }
+    virtual bool Start() override final {
+        StartMonitor();
+        return true;
+    }
 
     virtual void Stop() override final {
         if (stopped_.exchange(true)) {
@@ -423,7 +424,7 @@ struct UsbFfsConnection : public Connection {
                     LOG(FATAL) << "hit EOF on eventfd";
                 }
 
-                ReadEvents();
+                HandleEvents();
 
                 std::lock_guard<std::mutex> lock(write_mutex_);
                 SubmitWrites();
@@ -484,7 +485,7 @@ struct UsbFfsConnection : public Connection {
         return block;
     }
 
-    void ReadEvents() {
+    void HandleEvents() {
         static constexpr size_t kMaxEvents = kUsbReadQueueDepth + kUsbWriteQueueDepth;
         struct io_event events[kMaxEvents];
         struct timespec timeout = {.tv_sec = 0, .tv_nsec = 0};
@@ -535,6 +536,7 @@ struct UsbFfsConnection : public Connection {
         uint64_t read_idx = id.id % kUsbReadQueueDepth;
         IoReadBlock* block = &read_requests_[read_idx];
         block->pending = false;
+        VLOG(USB) << "HandleRead, resizing from " << block->payload.size() << " to " << size;
         block->payload.resize(size);
 
         // Notification for completed reads can be received out of order.
@@ -561,43 +563,20 @@ struct UsbFfsConnection : public Connection {
 
     bool ProcessRead(IoReadBlock* block) {
         if (!block->payload.empty()) {
-            if (!incoming_header_.has_value()) {
-                if (block->payload.size() != sizeof(amessage)) {
-                    HandleError("received packet of unexpected length while reading header");
-                    return false;
-                }
-                amessage& msg = incoming_header_.emplace();
-                memcpy(&msg, block->payload.data(), sizeof(msg));
-                LOG(DEBUG) << "USB read:" << dump_header(&msg);
-                incoming_header_ = msg;
+            if (packet_reader_.add_bytes(std::move(block->payload)) != APacketReader::OK) {
+                HandleError("Error while reading USB block");
+                return false;
+            }
 
-                if (msg.command == A_CNXN) {
+            auto packets = packet_reader_.get_packets();
+            for (auto& p : packets) {
+                if (p->msg.command == A_CNXN) {
                     CancelWrites();
                 }
-            } else {
-                size_t bytes_left = incoming_header_->data_length - incoming_payload_.size();
-                if (block->payload.size() > bytes_left) {
-                    HandleError("received too many bytes while waiting for payload");
-                    return false;
-                }
-                incoming_payload_.append(std::move(block->payload));
+                transport_->HandleRead(std::move(p));
             }
 
-            if (incoming_header_->data_length == incoming_payload_.size()) {
-                auto packet = std::make_unique<apacket>();
-                packet->msg = *incoming_header_;
-
-                // TODO: Make apacket contain an IOVector so we don't have to coalesce.
-                packet->payload = std::move(incoming_payload_).coalesce();
-                transport_->HandleRead(std::move(packet));
-
-                incoming_header_.reset();
-                // reuse the capacity of the incoming payload while we can.
-                auto free_block = incoming_payload_.clear();
-                if (block->payload.capacity() == 0) {
-                    block->payload = std::move(free_block);
-                }
-            }
+            block->payload.clear();
         }
 
         PrepareReadBlock(block, block->id().id + kUsbReadQueueDepth);
@@ -609,16 +588,10 @@ struct UsbFfsConnection : public Connection {
         block->pending = true;
         struct iocb* iocb = &block->control;
         if (io_submit(aio_context_.get(), 1, &iocb) != 1) {
-            if (errno == EINVAL && !gFfsAioSupported.has_value()) {
-                HandleError("failed to submit first read, AIO on FFS not supported");
-                gFfsAioSupported = false;
-                return false;
-            }
             HandleError(StringPrintf("failed to submit read: %s", strerror(errno)));
             return false;
         }
 
-        gFfsAioSupported = true;
         return true;
     }
 
@@ -730,8 +703,7 @@ struct UsbFfsConnection : public Connection {
     unique_fd write_fd_;
 
     bool connection_started_ = false;
-    std::optional<amessage> incoming_header_;
-    IOVector incoming_payload_;
+    APacketReader packet_reader_;
 
     std::array<IoReadBlock, kUsbReadQueueDepth> read_requests_;
     IOVector read_data_;
@@ -749,8 +721,6 @@ struct UsbFfsConnection : public Connection {
 
     static constexpr int kInterruptionSignal = SIGUSR1;
 };
-
-void usb_init_legacy();
 
 static void usb_ffs_open_thread() {
     adb_thread_setname("usb ffs open");
@@ -770,11 +740,6 @@ static void usb_ffs_open_thread() {
     });
 
     while (true) {
-        if (gFfsAioSupported.has_value() && !gFfsAioSupported.value()) {
-            LOG(INFO) << "failed to use nonblocking ffs, falling back to legacy";
-            return usb_init_legacy();
-        }
-
         unique_fd control;
         unique_fd bulk_out;
         unique_fd bulk_in;
@@ -789,7 +754,7 @@ static void usb_ffs_open_thread() {
             LOG(INFO) << "resuming USB";
         }
 
-        atransport* transport = new atransport();
+        atransport* transport = new atransport(kTransportUsb);
         transport->serial = "UsbFfs";
         std::promise<void> destruction_notifier;
         std::future<void> future = destruction_notifier.get_future();
@@ -802,13 +767,5 @@ static void usb_ffs_open_thread() {
 }
 
 void usb_init() {
-    bool use_nonblocking = android::base::GetBoolProperty(
-            "persist.adb.nonblocking_ffs",
-            android::base::GetBoolProperty("ro.adb.nonblocking_ffs", true));
-
-    if (use_nonblocking) {
-        std::thread(usb_ffs_open_thread).detach();
-    } else {
-        usb_init_legacy();
-    }
+    std::thread(usb_ffs_open_thread).detach();
 }

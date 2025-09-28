@@ -13,6 +13,7 @@
 // limitations under the License.
 
 package {
+    default_team: "trendy_team_native_tools_libraries",
     default_applicable_licenses: ["packages_modules_adb_license"],
 }
 
@@ -47,7 +48,7 @@ cc_defaults {
         "-Wno-missing-field-initializers",
         "-Wthread-safety",
         "-Wvla",
-        "-DADB_HOST=1",         // overridden by adbd_defaults
+        "-DADB_HOST=1", // overridden by adbd_defaults
         "-DANDROID_BASE_UNIQUE_FD_DISABLE_IMPLICIT_CONVERSION=1",
     ],
     cpp_std: "experimental",
@@ -112,7 +113,10 @@ cc_defaults {
     name: "adbd_defaults",
     defaults: ["adb_defaults"],
 
-    cflags: ["-UADB_HOST", "-DADB_HOST=0", "-DLEGACY_FFS=1"],
+    cflags: [
+        "-UADB_HOST",
+        "-DADB_HOST=0",
+    ],
 }
 
 cc_defaults {
@@ -170,7 +174,7 @@ library_linking_strategy_cc_defaults {
         "libselinux",
     ],
 
-    soong_config_variables:{
+    soong_config_variables: {
         library_linking_strategy: {
             prefer_static: {
                 static_libs: [
@@ -212,6 +216,7 @@ libadb_srcs = [
     "adb_trace.cpp",
     "adb_unique_fd.cpp",
     "adb_utils.cpp",
+    "apacket_reader.cpp",
     "fdevent/fdevent.cpp",
     "services.cpp",
     "sockets.cpp",
@@ -220,7 +225,6 @@ libadb_srcs = [
     "sysdeps/errno.cpp",
     "transport.cpp",
     "transport_fd.cpp",
-    "transport_legacy.cpp",
     "types.cpp",
 ]
 
@@ -271,7 +275,7 @@ cc_library_host_static {
         "client/auth.cpp",
         "client/adb_wifi.cpp",
         "client/usb_libusb.cpp",
-        "client/transport_local.cpp",
+        "client/transport_emulator.cpp",
         "client/mdnsresponder_client.cpp",
         "client/mdns_utils.cpp",
         "client/transport_mdns.cpp",
@@ -302,6 +306,7 @@ cc_library_host_static {
 
     static_libs: [
         "libadb_crypto",
+        "libadb_host_protos",
         "libadb_pairing_connection",
         "libadb_protos",
         "libadb_tls_connection",
@@ -370,6 +375,7 @@ cc_test_host {
     static_libs: [
         "libadb_crypto_static",
         "libadb_host",
+        "libadb_host_protos",
         "libadb_pairing_auth_static",
         "libadb_pairing_connection_static",
         "libadb_protos_static",
@@ -384,7 +390,7 @@ cc_test_host {
         "libmdnssd",
         "libopenscreen-discovery",
         "libopenscreen-platform-impl",
-        "libprotobuf-cpp-lite",
+        "libprotobuf-cpp-full",
         "libssl",
         "libusb",
     ],
@@ -395,16 +401,34 @@ cc_test_host {
             ldflags: ["-municode"],
             shared_libs: ["AdbWinApi"],
         },
+        // TODO: Create an asan_default rule and use it for adb_asan target
+        // and ALL unit tests.
+        linux: {
+            sanitize: {
+                address: true,
+            },
+            strip: {
+                none: true,
+            },
+        },
+        darwin: {
+            sanitize: {
+                address: true,
+            },
+            strip: {
+                none: true,
+            },
+        },
     },
 
     test_options: {
         // TODO(b/247985207) remove "no-remote" tag when b/247985207 is fixed.
         tags: ["no-remote"],
-    }
+    },
 }
 
-cc_binary_host {
-    name: "adb",
+cc_defaults {
+    name: "adb_binary_host_defaults",
 
     stl: "libc++_static",
     defaults: ["adb_defaults"],
@@ -426,14 +450,15 @@ cc_binary_host {
         "shell_service_protocol.cpp",
     ],
 
-    generated_headers: [
+    device_first_generated_headers: [
         "bin2c_fastdeployagent",
-        "bin2c_fastdeployagentscript"
+        "bin2c_fastdeployagentscript",
     ],
 
     static_libs: [
         "libadb_crypto",
         "libadb_host",
+        "libadb_host_protos",
         "libadb_pairing_auth",
         "libadb_pairing_connection",
         "libadb_protos",
@@ -496,10 +521,45 @@ cc_binary_host {
     },
 }
 
+cc_binary_host {
+    name: "adb",
+    defaults: ["adb_binary_host_defaults"],
+}
+
+cc_binary_host {
+    name: "adb_asan",
+    defaults: ["adb_binary_host_defaults"],
+    target: {
+        darwin: {
+            sanitize: {
+                address: true,
+            },
+            strip: {
+                none: true,
+            },
+        },
+        linux: {
+            sanitize: {
+                address: true,
+            },
+            strip: {
+                none: true,
+            },
+        },
+        // Not supported on Windows yet...
+        windows: {
+            enabled: false,
+        },
+    },
+}
+
 // libadbd_core contains the common sources to build libadbd and libadbd_services.
 cc_library_static {
     name: "libadbd_core",
-    defaults: ["adbd_defaults", "host_adbd_supported"],
+    defaults: [
+        "adbd_defaults",
+        "host_adbd_supported",
+    ],
     recovery_available: true,
 
     // libminadbd wants both, as it's used to build native tests.
@@ -510,7 +570,7 @@ cc_library_static {
         "daemon/auth.cpp",
         "daemon/jdwp_service.cpp",
         "daemon/logging.cpp",
-        "daemon/transport_local.cpp",
+        "daemon/transport_socket_server.cpp",
     ],
 
     generated_headers: ["platform_tools_version"],
@@ -547,14 +607,8 @@ cc_library_static {
                 "daemon/property_monitor.cpp",
                 "daemon/usb.cpp",
                 "daemon/usb_ffs.cpp",
-                "daemon/usb_legacy.cpp",
                 "daemon/watchdog.cpp",
-            ]
-        },
-        linux_glibc: {
-            srcs: [
-                "daemon/usb_dummy.cpp",
-             ]
+            ],
         },
         recovery: {
             exclude_shared_libs: [
@@ -562,7 +616,7 @@ cc_library_static {
                 "libadb_pairing_connection",
                 "libapp_processes_protos_lite",
             ],
-        }
+        },
     },
 
     min_sdk_version: "30",
@@ -578,14 +632,21 @@ cc_library_static {
 
 cc_library {
     name: "libadbd_services",
-    defaults: ["adbd_defaults", "host_adbd_supported"],
+    defaults: [
+        "adbd_defaults",
+        "host_adbd_supported",
+    ],
     recovery_available: true,
     compile_multilib: "both",
+
+    // avoid getting duplicate symbol of android::build::getbuildnumber().
+    use_version_lib: false,
 
     srcs: [
         "daemon/file_sync_service.cpp",
         "daemon/services.cpp",
         "daemon/shell_service.cpp",
+        "daemon/tradeinmode.cpp",
         "shell_service_protocol.cpp",
     ],
 
@@ -636,6 +697,7 @@ cc_library {
                 "libselinux",
             ],
             static_libs: [
+                "android_trade_in_mode_flags_cc_lib",
                 "adbroot_aidl_interface-ndk",
             ],
         },
@@ -649,6 +711,7 @@ cc_library {
                 "libadb_pairing_connection",
             ],
             exclude_static_libs: [
+                "android_trade_in_mode_flags_cc_lib",
                 "adbroot_aidl_interface-ndk",
             ],
         },
@@ -667,7 +730,10 @@ cc_library {
 
 cc_library {
     name: "libadbd",
-    defaults: ["adbd_defaults", "host_adbd_supported"],
+    defaults: [
+        "adbd_defaults",
+        "host_adbd_supported",
+    ],
     recovery_available: true,
     min_sdk_version: "30",
     apex_available: ["com.android.adbd"],
@@ -714,9 +780,8 @@ cc_library {
                 "libadb_pairing_auth",
                 "libadb_pairing_connection",
             ],
-        }
+        },
     },
-
 
     visibility: [
         "//bootable/recovery/minadbd",
@@ -724,10 +789,12 @@ cc_library {
     ],
 }
 
-cc_binary {
-    name: "adbd",
-    defaults: ["adbd_defaults", "host_adbd_supported", "libadbd_binary_dependencies"],
-    recovery_available: true,
+cc_defaults {
+    name: "adbd_binary_defaults",
+    defaults: [
+        "adbd_defaults",
+        "libadbd_binary_dependencies",
+    ],
     min_sdk_version: "30",
     apex_available: ["com.android.adbd"],
 
@@ -758,7 +825,14 @@ cc_binary {
     shared_libs: [
         "libadbd_auth",
     ],
+}
 
+cc_binary {
+    name: "adbd",
+    defaults: [
+        "host_adbd_supported",
+        "adbd_binary_defaults",
+    ],
     target: {
         android: {
             shared_libs: [
@@ -766,6 +840,7 @@ cc_binary {
             ],
 
             static_libs: [
+                "android_trade_in_mode_flags_cc_lib",
                 "adbroot_aidl_interface-ndk",
             ],
         },
@@ -778,10 +853,20 @@ cc_binary {
             ],
 
             exclude_static_libs: [
+                "android_trade_in_mode_flags_cc_lib",
                 "adbroot_aidl_interface-ndk",
             ],
-        }
+        },
     },
+}
+
+cc_binary {
+    name: "adbd.recovery",
+    defaults: [
+        "adbd_binary_defaults",
+    ],
+    recovery: true,
+    stem: "adbd",
 }
 
 phony {
@@ -880,7 +965,10 @@ ADBD_TEST_LIBS = [
 cc_test {
     name: "adbd_test",
 
-    defaults: ["adbd_defaults", "libadbd_binary_dependencies"],
+    defaults: [
+        "adbd_defaults",
+        "libadbd_binary_dependencies",
+    ],
 
     recovery_available: false,
     srcs: libadb_test_srcs + [
@@ -889,6 +977,8 @@ cc_test {
         "daemon/services.cpp",
         "daemon/shell_service.cpp",
         "daemon/shell_service_test.cpp",
+        "daemon/tradeinmode.cpp",
+        "daemon/tradeinmode_test.cpp",
         "test_utils/test_utils.cpp",
         "shell_service_protocol_test.cpp",
         "mdns_test.cpp",
@@ -901,6 +991,9 @@ cc_test {
             srcs: [
                 "daemon/property_monitor_test.cpp",
             ],
+            static_libs: [
+                "android_trade_in_mode_flags_cc_lib",
+            ],
         },
     },
 
@@ -908,6 +1001,8 @@ cc_test {
         "liblog",
     ],
 
+    version_script: "adbd_test.map",
+    stl: "libc++_static",
     static_libs: ADBD_TEST_LIBS,
 
     // Shared lib versions of static libs can potentially come from
@@ -918,7 +1013,10 @@ cc_test {
     // adbd_test uses the static version of these libraries above, so exclude them here.
     exclude_shared_libs: ADBD_TEST_LIBS,
 
-    test_suites: ["general-tests", "mts-adbd"],
+    test_suites: [
+        "general-tests",
+        "mts-adbd",
+    ],
     require_root: true,
 }
 
@@ -939,16 +1037,26 @@ python_test_host {
     name: "adb_integration_test_device",
     main: "test_device.py",
     srcs: [
+        "proto/app_processes.proto",
+        ":adb_host_proto",
         "test_device.py",
     ],
+    proto: {
+        canonical_path_from_root: false,
+    },
     libs: [
         "adb_py",
+        "libprotobuf-python",
     ],
     test_config: "adb_integration_test_device.xml",
     test_suites: ["general-tests"],
     test_options: {
         unit_test: false,
     },
+    device_common_data: [
+        ":adb_test_app1",
+        ":adb_test_app2",
+    ],
 }
 
 // Note: using pipe for xxd to control the variable name generated
@@ -1014,6 +1122,7 @@ cc_test_host {
     static_libs: [
         "libadb_crypto_static",
         "libadb_host",
+        "libadb_host_protos",
         "libadb_pairing_auth_static",
         "libadb_pairing_connection_static",
         "libadb_protos_static",
@@ -1030,7 +1139,7 @@ cc_test_host {
         "libmdnssd",
         "libopenscreen-discovery",
         "libopenscreen-platform-impl",
-        "libprotobuf-cpp-lite",
+        "libprotobuf-cpp-full",
         "libssl",
         "libusb",
         "libutils",
